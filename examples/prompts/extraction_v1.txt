@@ -1,0 +1,4 @@
+Extract the requested record as a single JSON object. Respond with JSON only, no prose
+and no code fence.
+
+{input}

@@ -1,0 +1,254 @@
+"""Provider behaviour. The HTTP adapters are exercised against stub transports only."""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from llm_eval.errors import ProviderError
+from llm_eval.models import ProviderConfig
+from llm_eval.providers import available_providers, build_provider
+from llm_eval.providers.mock import MockProvider
+from llm_eval.providers.openai_compat import OpenAICompatProvider
+from llm_eval.scorers.judges import VERDICT_SCHEMA
+
+
+class TestRegistry:
+    def test_known_kinds_are_registered(self) -> None:
+        assert set(available_providers()) == {"mock", "openai", "anthropic", "gemini"}
+
+    def test_build_mock(self) -> None:
+        provider = build_provider(ProviderConfig(kind="mock"))
+        assert isinstance(provider, MockProvider)
+
+    def test_unknown_kind_rejected_by_the_config_model(self) -> None:
+        """Pydantic's Literal catches typos before the registry ever sees them."""
+        with pytest.raises(ValueError, match="Input should be"):
+            ProviderConfig(kind="nope")  # type: ignore[arg-type]
+
+    def test_registry_rejects_an_unregistered_kind(self) -> None:
+        """The registry guard still matters for configs built programmatically."""
+        config = ProviderConfig(kind="mock")
+        object.__setattr__(config, "kind", "not_registered")
+        with pytest.raises(ProviderError, match="Unknown provider kind"):
+            build_provider(config)
+
+
+class TestMockDeterminism:
+    """The offline demo is only meaningful if the mock is genuinely deterministic."""
+
+    def test_same_input_gives_identical_output(self, mock_provider: MockProvider) -> None:
+        a = mock_provider.complete("What is your refund window?")
+        b = mock_provider.complete("What is your refund window?")
+        assert a.text == b.text
+        assert a.latency_ms == b.latency_ms
+        assert a.usage.completion_tokens == b.usage.completion_tokens
+
+    def test_determinism_holds_across_instances(self) -> None:
+        cfg = ProviderConfig(kind="mock", model="mock-1")
+        first = MockProvider(cfg).complete("How do I reset my password?")
+        second = MockProvider(cfg).complete("How do I reset my password?")
+        assert first.text == second.text
+        assert first.latency_ms == second.latency_ms
+
+    def test_different_inputs_give_different_output(self, mock_provider: MockProvider) -> None:
+        a = mock_provider.complete("What is your refund window?")
+        b = mock_provider.complete("What are your business hours?")
+        assert a.text != b.text
+
+    def test_unknown_input_still_deterministic(self, mock_provider: MockProvider) -> None:
+        a = mock_provider.complete("something entirely unmapped")
+        b = mock_provider.complete("something entirely unmapped")
+        assert a.text == b.text
+        assert a.text
+
+    def test_terse_system_prompt_changes_the_answer(self, mock_provider: MockProvider) -> None:
+        """This is what makes the A/B prompt demo produce a real diff."""
+        loose = mock_provider.complete("What is your refund window?", system="Be helpful.")
+        terse = mock_provider.complete("What is your refund window?", system="Be terse.")
+        assert loose.text != terse.text
+        assert len(terse.text) < len(loose.text)
+
+    def test_grounding_instruction_suppresses_the_invented_discount(
+        self, mock_provider: MockProvider
+    ) -> None:
+        loose = mock_provider.complete("Is there a student discount?")
+        grounded = mock_provider.complete("Is there a student discount?", system="Be terse.")
+        assert "60%" in loose.text
+        assert "60%" not in grounded.text
+
+    def test_usage_and_cost_are_populated(self, mock_provider: MockProvider) -> None:
+        completion = mock_provider.complete("What are your business hours?")
+        assert completion.usage.prompt_tokens > 0
+        assert completion.usage.completion_tokens > 0
+        assert completion.usage.cost_usd > 0
+
+    def test_call_count_tracks_invocations(self, mock_provider: MockProvider) -> None:
+        mock_provider.complete("a")
+        mock_provider.complete("b")
+        assert mock_provider.call_count == 2
+
+
+class TestMockJudge:
+    def test_returns_schema_valid_payload(self, mock_provider: MockProvider) -> None:
+        payload, completion = mock_provider.complete_json(
+            "QUESTION: q\nCONTEXT: refunds within 30 days\nANSWER: refunds within 30 days",
+            VERDICT_SCHEMA,
+        )
+        assert set(payload) >= {"score", "reasoning"}
+        assert 0.0 <= payload["score"] <= 1.0
+        assert json.loads(completion.text) == payload
+
+    def test_grounded_answer_beats_ungrounded(self, mock_provider: MockProvider) -> None:
+        grounded, _ = mock_provider.complete_json(
+            "QUESTION: q\nCONTEXT: refunds accepted within 30 days of delivery\n"
+            "ANSWER: refunds accepted within 30 days of delivery",
+            VERDICT_SCHEMA,
+        )
+        ungrounded, _ = mock_provider.complete_json(
+            "QUESTION: q\nCONTEXT: refunds accepted within 30 days of delivery\n"
+            "ANSWER: bananas are purple on Tuesdays in Reykjavik",
+            VERDICT_SCHEMA,
+        )
+        assert grounded["score"] > ungrounded["score"]
+
+    def test_judging_is_deterministic(self, mock_provider: MockProvider) -> None:
+        prompt = "QUESTION: q\nCONTEXT: c\nANSWER: a"
+        first, _ = mock_provider.complete_json(prompt, VERDICT_SCHEMA)
+        second, _ = mock_provider.complete_json(prompt, VERDICT_SCHEMA)
+        assert first == second
+
+    def test_unsatisfiable_schema_raises(self, mock_provider: MockProvider) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"nope": {"type": "string"}},
+            "required": ["nope"],
+        }
+        with pytest.raises(ProviderError, match="cannot satisfy"):
+            mock_provider.complete_json("QUESTION: q\nANSWER: a", schema)
+
+
+def stub_openai(handler: object) -> OpenAICompatProvider:
+    transport = httpx.MockTransport(handler)  # type: ignore[arg-type]
+    client = httpx.Client(transport=transport)
+    config = ProviderConfig(kind="openai", model="gpt-test", api_key_env="TEST_KEY")
+    return OpenAICompatProvider(config, client=client)
+
+
+class TestOpenAICompat:
+    """Exercised against httpx.MockTransport - no network, no key, no vendor SDK."""
+
+    def test_parses_a_normal_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers["Authorization"] == "Bearer sk-test"
+            body = json.loads(request.content)
+            assert body["model"] == "gpt-test"
+            assert body["messages"][0]["role"] == "system"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "hello there"}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+                },
+            )
+
+        completion = stub_openai(handler).complete("hi", system="be nice")
+        assert completion.text == "hello there"
+        assert completion.usage.prompt_tokens == 11
+
+    def test_missing_api_key_is_a_clear_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("TEST_KEY", raising=False)
+        provider = stub_openai(lambda r: httpx.Response(200, json={}))
+        with pytest.raises(ProviderError, match="TEST_KEY"):
+            provider.complete("hi")
+
+    def test_http_error_surfaces_status_and_body(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = stub_openai(lambda r: httpx.Response(429, text="rate limited"))
+        with pytest.raises(ProviderError, match="HTTP 429"):
+            provider.complete("hi")
+
+    def test_empty_choices_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = stub_openai(lambda r: httpx.Response(200, json={"choices": []}))
+        with pytest.raises(ProviderError, match="no choices"):
+            provider.complete("hi")
+
+    def test_structured_output_requests_json_schema(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        seen: dict[str, object] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen.update(body)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": '{"score": 0.8, "reasoning": "fine"}'}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+                },
+            )
+
+        payload, _ = stub_openai(handler).complete_json("judge this", VERDICT_SCHEMA)
+        assert payload == {"score": 0.8, "reasoning": "fine"}
+        assert seen["response_format"]["type"] == "json_schema"  # type: ignore[index]
+
+    def test_invalid_json_from_judge_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = stub_openai(
+            lambda r: httpx.Response(
+                200, json={"choices": [{"message": {"content": "Score: eight out of ten"}}]}
+            )
+        )
+        with pytest.raises(ProviderError, match="valid JSON"):
+            provider.complete_json("judge", VERDICT_SCHEMA)
+
+    def test_schema_violating_judge_output_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A judge returning score=5 on a 0..1 scale must be rejected, not silently used."""
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = stub_openai(
+            lambda r: httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"score": 5, "reasoning": "great"}'}}]},
+            )
+        )
+        with pytest.raises(ProviderError, match="schema validation"):
+            provider.complete_json("judge", VERDICT_SCHEMA)
+
+    def test_falls_back_to_json_object_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Older endpoints reject json_schema; the retry keeps them working."""
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        attempts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            mode = body["response_format"]["type"]
+            attempts.append(mode)
+            if mode == "json_schema":
+                return httpx.Response(400, text="unsupported parameter: json_schema")
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"score": 1, "reasoning": "ok"}'}}]},
+            )
+
+        payload, _ = stub_openai(handler).complete_json("judge", VERDICT_SCHEMA)
+        assert attempts == ["json_schema", "json_object"]
+        assert payload["score"] == 1
+
+    def test_cost_stays_zero_without_a_price_table(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The harness reports 0.0 rather than guessing a vendor price."""
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        provider = stub_openai(
+            lambda r: httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "hi"}}],
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 1000},
+                },
+            )
+        )
+        assert provider.complete("hi").usage.cost_usd == 0.0

@@ -1,0 +1,135 @@
+# Reusable eval-regression gate.
+#
+# Runs a suite against a baseline prompt and a candidate prompt, diffs the two runs, and
+# fails the job if quality regressed beyond the configured threshold. The HTML diff is
+# uploaded as an artifact and the summary table is written to the job summary, so a
+# reviewer sees *which cases* moved without leaving the PR.
+#
+# Call it from another workflow:
+#
+#   jobs:
+#     eval:
+#       uses: ridwanspace/llm-eval-harness/.github/workflows/eval-gate.yml@main
+#       with:
+#         baseline-suite: examples/suites/support_qa_v1.yaml
+#         candidate-suite: examples/suites/support_qa_v2.yaml
+#         max-mean-drop: "0.02"
+#       secrets:
+#         api-key: ${{ secrets.OPENAI_API_KEY }}   # omit entirely to run on the mock provider
+
+name: Eval gate
+
+on:
+  workflow_call:
+    inputs:
+      baseline-suite:
+        description: Suite YAML describing the baseline (current production) prompt.
+        required: true
+        type: string
+      candidate-suite:
+        description: Suite YAML describing the candidate prompt from this PR.
+        required: true
+        type: string
+      max-mean-drop:
+        description: Largest tolerated drop in mean score before the gate fails.
+        required: false
+        type: string
+        default: "0.0"
+      max-regressions:
+        description: Largest tolerated number of regressed cases. Empty means unlimited.
+        required: false
+        type: string
+        default: ""
+      tolerance:
+        description: Per-case score movement treated as judge noise rather than a change.
+        required: false
+        type: string
+        default: "0.02"
+      judge-repeat:
+        description: Judge samples per case. Raise above 1 to average out judge variance.
+        required: false
+        type: string
+        default: "1"
+      python-version:
+        required: false
+        type: string
+        default: "3.12"
+    secrets:
+      api-key:
+        description: Optional model API key. Without it the suites must use the mock provider.
+        required: false
+
+jobs:
+  eval-gate:
+    name: eval regression gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+
+      - name: Install harness
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Run baseline
+        env:
+          OPENAI_API_KEY: ${{ secrets.api-key }}
+        run: |
+          llm-eval run "${{ inputs.baseline-suite }}" \
+            --out runs/baseline.json \
+            --judge-repeat "${{ inputs.judge-repeat }}"
+
+      - name: Run candidate
+        env:
+          OPENAI_API_KEY: ${{ secrets.api-key }}
+        run: |
+          llm-eval run "${{ inputs.candidate-suite }}" \
+            --out runs/candidate.json \
+            --judge-repeat "${{ inputs.judge-repeat }}"
+
+      # `set -o pipefail` matters: without it `tee` would swallow the non-zero exit code
+      # from a failed gate and the job would pass while quality regressed.
+      - name: Diff and gate
+        id: gate
+        run: |
+          set -o pipefail
+          ARGS=(runs/baseline.json runs/candidate.json
+                --tolerance "${{ inputs.tolerance }}"
+                --max-mean-drop "${{ inputs.max-mean-drop }}"
+                --html runs/diff.html
+                --out runs/diff.json)
+          if [ -n "${{ inputs.max-regressions }}" ]; then
+            ARGS+=(--max-regressions "${{ inputs.max-regressions }}")
+          fi
+          llm-eval diff "${ARGS[@]}" 2>&1 | tee runs/diff.txt
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo '## Eval regression gate'
+            echo
+            if [ "${{ steps.gate.outcome }}" = "success" ]; then
+              echo '**Gate passed** — no regression beyond the configured threshold.'
+            else
+              echo '**Gate failed** — quality regressed. See the diff below.'
+            fi
+            echo
+            echo '```'
+            cat runs/diff.txt 2>/dev/null || echo 'no diff output produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload eval artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-diff
+          path: runs/
+          retention-days: 14

@@ -1,0 +1,10 @@
+You are a helpful customer support assistant.
+
+Use the context below to answer the customer's question.
+
+CONTEXT:
+{context}
+
+QUESTION: {input}
+
+Answer:

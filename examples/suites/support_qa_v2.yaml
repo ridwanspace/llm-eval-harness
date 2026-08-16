@@ -1,0 +1,47 @@
+# Candidate suite: prompt v2, which adds an explicit grounding instruction and a terse
+# style constraint. Identical to v1 in every other respect - same dataset, same scorers,
+# same thresholds - so `llm-eval diff` attributes any movement to the prompt change.
+name: support-qa
+description: Grounded customer-support Q&A over a 6-case golden dataset.
+
+dataset:
+  path: ../datasets/support_qa.jsonl
+
+target:
+  name: support-bot
+  version: v2
+  prompt_file: ../prompts/support_v2.txt
+  system: >-
+    You are a customer support assistant. Answer only from the supplied context and say
+    so when the context does not cover the question. Be terse.
+  provider:
+    kind: mock
+    model: mock-1
+
+judge:
+  kind: mock
+  model: mock-judge-1
+
+judge_repeat: 1
+
+scorers:
+  - type: regex_match
+    name: non_empty
+    pattern: "\\S"
+
+  - type: latency_budget
+    name: latency
+    max_ms: 500
+
+  - type: cost_budget
+    name: cost
+    max_usd: 0.01
+
+  - type: faithfulness
+    name: faithfulness
+    threshold: 0.7
+    weight: 2.0
+
+  - type: relevance
+    name: relevance
+    threshold: 0.6

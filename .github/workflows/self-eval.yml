@@ -1,0 +1,82 @@
+# The harness gating itself, so the reusable workflow above is demonstrably wired up
+# rather than merely documented.
+#
+# Two jobs, because they demonstrate the two outcomes a reviewer needs to see:
+#
+#  * `no-regression` re-runs the *same* suite as both baseline and candidate. Because the
+#    mock provider is deterministic, the correct result is a clean pass with zero drift.
+#    If this job ever fails, determinism broke.
+#
+#  * `known-regression` runs v1 against v2. That comparison genuinely regresses 3 of 6
+#    cases (the v2 prompt trades verbosity for grounding), so the gate is expected to
+#    FAIL and the job asserts that it fails. A gate that cannot fail is decoration.
+
+name: Self eval
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  no-regression:
+    name: gate passes when nothing changed
+    uses: ./.github/workflows/eval-gate.yml
+    with:
+      baseline-suite: examples/suites/support_qa_v1.yaml
+      candidate-suite: examples/suites/support_qa_v1.yaml
+      max-mean-drop: "0.0"
+
+  known-regression:
+    name: gate catches the v1 to v2 regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install harness
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Produce both runs
+        run: |
+          llm-eval run examples/suites/support_qa_v1.yaml --out runs/v1.json
+          llm-eval run examples/suites/support_qa_v2.yaml --out runs/v2.json
+
+      - name: Assert the gate fails on a real regression
+        run: |
+          set +e
+          llm-eval diff runs/v1.json runs/v2.json --html runs/diff.html | tee runs/diff.txt
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 1 ]; then
+            echo "::error::expected exit code 1 (gate failed) but got $status"
+            exit 1
+          fi
+          echo "Gate correctly failed with exit code 1."
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo '## Known-regression demo'
+            echo
+            echo 'The v2 prompt fixes an ungrounded answer but shortens two others.'
+            echo 'The gate is expected to fail here — that is the demonstration.'
+            echo
+            echo '```'
+            cat runs/diff.txt 2>/dev/null || echo 'no diff output produced'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: self-eval-diff
+          path: runs/
+          retention-days: 14

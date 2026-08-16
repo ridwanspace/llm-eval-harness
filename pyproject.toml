@@ -1,0 +1,94 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "llm-eval-harness"
+version = "0.1.0"
+description = "Golden-dataset + LLM-as-judge evaluation harness with prompt-version regression diffing."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Muhammad Ridwan" }]
+keywords = ["llm", "evaluation", "llm-as-judge", "prompt-engineering", "regression-testing"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Testing",
+]
+dependencies = [
+  "pydantic>=2.7",
+  "PyYAML>=6.0",
+  "typer>=0.12",
+  "rich>=13.7",
+  "httpx>=0.27",
+  "jsonschema>=4.21",
+  "opentelemetry-api>=1.24",
+  "opentelemetry-sdk>=1.24",
+]
+
+[project.optional-dependencies]
+# Upper bounds are deliberate. Lint and type checkers add new rules in minor releases,
+# so an open-ended floor means a future ruff or mypy release fails CI on code that never
+# changed. Bump these consciously and fix the new findings in the same commit.
+dev = [
+  "pytest>=8.0,<10",
+  "pytest-cov>=5.0,<8",
+  "ruff>=0.5,<0.17",
+  "mypy>=1.10,<3",
+  "types-PyYAML>=6.0,<7",
+  "types-jsonschema>=4.21,<5",
+]
+
+[project.scripts]
+llm-eval = "llm_eval.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/ridwanspace/llm-eval-harness"
+Issues = "https://github.com/ridwanspace/llm-eval-harness/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llm_eval"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "RET", "ARG", "T20", "PTH"]
+# B008: typer declares CLI defaults via function calls in signatures, by design.
+# UP042: Verdict subclasses (str, Enum) rather than StrEnum so its JSON serialization
+#        stays explicit and identical across the 3.11/3.12 matrix.
+ignore = ["B008", "UP042"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test stubs take callback arguments they deliberately ignore (httpx handlers, monkeypatched
+# scorer methods), so the unused-argument rules are noise here rather than signal.
+"tests/*" = ["ARG001", "ARG002", "ARG005"]
+"src/llm_eval/cli.py" = ["T20"]
+# Example scripts are user-facing CLIs; printing is their whole job.
+"examples/*.py" = ["T20"]
+# The HTML reporter embeds a stylesheet as a string literal; wrapping CSS rules at 100
+# columns makes them harder to read, not easier.
+"src/llm_eval/reporters/html.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src", "tests"]
+strict = true
+warn_unused_ignores = true
+disallow_untyped_decorators = false
+plugins = []
+
+[[tool.mypy.overrides]]
+module = ["opentelemetry.*", "jsonschema.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error::DeprecationWarning:llm_eval.*"]

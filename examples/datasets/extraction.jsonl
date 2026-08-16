@@ -1,0 +1,3 @@
+{"id": "order-1", "input": "Extract the order record from: Order A-1042 shipped, total $129.50.", "tags": ["order"]}
+{"id": "customer-1", "input": "Extract the customer record from: Dana Whitfield, dana@example.com, gold tier.", "tags": ["customer"]}
+{"id": "unparseable", "input": "Pull a structured record out of this garbled note: ???", "tags": ["trap"]}

@@ -1,0 +1,36 @@
+# Structured-extraction suite: shows the deterministic scorers doing the work.
+#
+# When the task has a machine-checkable right answer, an LLM judge adds cost and variance
+# for nothing. This suite uses json_schema_valid + contains_all and calls no judge at all.
+name: order-extraction
+description: Extract structured order/customer records and validate them against a schema.
+
+dataset:
+  path: ../datasets/extraction.jsonl
+
+target:
+  name: extractor
+  version: v1
+  prompt_file: ../prompts/extraction_v1.txt
+  provider:
+    kind: mock
+    model: mock-1
+
+scorers:
+  - type: json_schema_valid
+    name: schema
+    weight: 2.0
+    schema:
+      type: object
+      properties:
+        order_id: { type: string }
+        status: { type: string, enum: [pending, shipped, delivered, cancelled] }
+        total_usd: { type: number, minimum: 0 }
+        name: { type: string }
+        email: { type: string }
+        tier: { type: string }
+      additionalProperties: false
+
+  - type: latency_budget
+    name: latency
+    max_ms: 500

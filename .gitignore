@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Environments
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Eval artifacts: run JSON and generated HTML reports are outputs, not sources.
+runs/
+*.run.json
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

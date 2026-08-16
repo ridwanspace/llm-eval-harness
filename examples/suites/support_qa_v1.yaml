@@ -1,0 +1,51 @@
+# Baseline suite: prompt v1, a friendly-but-loose support prompt.
+#
+# Runs entirely offline against the deterministic mock provider, so this file is what the
+# quickstart and the test-suite both exercise. Point `provider.kind` at `openai` and set
+# `base_url` / `api_key_env` to run the same suite against a real model.
+name: support-qa
+description: Grounded customer-support Q&A over a 6-case golden dataset.
+
+dataset:
+  path: ../datasets/support_qa.jsonl
+
+target:
+  name: support-bot
+  version: v1
+  prompt_file: ../prompts/support_v1.txt
+  system: You are a helpful customer support assistant.
+  provider:
+    kind: mock
+    model: mock-1
+
+# The judge defaults to the target provider when omitted; declared explicitly here so the
+# swap to a stronger judge model is a one-line change.
+judge:
+  kind: mock
+  model: mock-judge-1
+
+judge_repeat: 1
+
+scorers:
+  # Cheap deterministic gates first.
+  - type: regex_match
+    name: non_empty
+    pattern: "\\S"
+
+  - type: latency_budget
+    name: latency
+    max_ms: 500
+
+  - type: cost_budget
+    name: cost
+    max_usd: 0.01
+
+  # The expensive, high-signal check: is the answer actually grounded in the context?
+  - type: faithfulness
+    name: faithfulness
+    threshold: 0.7
+    weight: 2.0
+
+  - type: relevance
+    name: relevance
+    threshold: 0.6

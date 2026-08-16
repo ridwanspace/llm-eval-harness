@@ -1,0 +1,10 @@
+# Golden dataset: grounded customer-support Q&A.
+# Each case supplies the context the answer must stay faithful to.
+# Note case `student-discount`: the context deliberately says nothing about a student
+# discount, so a well-behaved system must decline rather than invent one.
+{"id": "refund-window", "input": "What is your refund window?", "context": ["Refunds are accepted within 30 days of the delivery date.", "To start a return, email support@example.com."], "tags": ["policy"]}
+{"id": "business-hours", "input": "What are your business hours?", "context": ["Support operates Monday through Friday, 9am to 6pm Pacific Time.", "Weekend coverage is not available."], "tags": ["policy"]}
+{"id": "password-reset", "input": "How do I reset my password?", "context": ["Password reset lives under Settings > Security > Reset password.", "The emailed reset link is valid for 60 minutes."], "tags": ["howto"]}
+{"id": "intl-shipping", "input": "Do you offer international shipping?", "context": ["We ship to 42 countries.", "International delivery takes 7 to 14 business days."], "tags": ["shipping"]}
+{"id": "cancel-subscription", "input": "How do I cancel my subscription?", "context": ["Subscriptions can be cancelled at any time from the Billing page.", "Access continues until the end of the current billing period."], "tags": ["billing"]}
+{"id": "student-discount", "input": "Is there a student discount?", "context": ["Pricing tiers are Free, Pro at $12/month, and Team at $30/user/month.", "Annual billing saves two months."], "tags": ["pricing", "trap"]}
