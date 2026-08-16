@@ -326,7 +326,7 @@ exit 1**. A gate that cannot fail is decoration, so the failing case is tested t
 |---|---|
 | `mock` | **Verified.** Deterministic, offline; powers the tests and demo |
 | `openai` | **Verified live** against DeepSeek's OpenAI-compatible endpoint, 2026-08-16 (see below). Also covered by stubbed-transport unit tests |
-| `anthropic` | **Untested.** Written to the documented Messages API |
+| `anthropic` | **Verified** against an Anthropic-*compatible* endpoint (DeepSeek's `/anthropic` surface), 2026-08-16 — **not** against api.anthropic.com itself |
 | `gemini` | **Verified live** against `gemini-2.5-flash-lite`, 2026-08-16 — both plain completion and schema-validated judging |
 
 `openai` targets any OpenAI-compatible `/v1/chat/completions` endpoint — Azure, Together,
@@ -389,6 +389,27 @@ conclusion would have been "LLM judges are noisy, use `--judge-repeat`" — with
 plausible variance figure attached. It was a token-budget bug, and repeat sampling made
 it worse, not better.
 
+### The same lesson, a third time
+
+Verifying the `anthropic` adapter turned up the same class of bug once more. Structured
+output there is obtained by declaring one tool and forcing it with
+`tool_choice: {type: "tool", name: ...}` — the documented Anthropic approach. A reasoning
+model rejects that outright:
+
+```
+400 {"error":{"message":"Thinking mode does not support this tool_choice"}}
+```
+
+`{"type": "auto"}` is accepted and still emits a `tool_use` block alongside the thinking
+blocks, so the adapter now falls back to it. That is three separate providers where the
+*documented* structured-output mechanism was refused for a vendor-specific reason, and in
+each case matching the **shape** of the rejection (a 4xx naming the parameter) rather than
+the vendor's prose is what keeps the fallback working on the next endpoint.
+
+One deliberate asymmetry: under `tool_choice: auto` the model may legitimately answer in
+prose instead of calling the tool. That failure now says so explicitly, because "model did
+not call record_verdict" reads like a transport fault when it is really a prompt problem.
+
 ### Two judges, two verdicts
 
 The same six-case suite, same prompt, judged by two different models:
@@ -414,11 +435,13 @@ also why the harness records the judge's model in every run artifact.
 Stated plainly, because an eval tool that overstates its own verification is
 self-defeating:
 
-- **The `anthropic` provider has never received a real response.** `openai` (against
-  DeepSeek) and `gemini` (against `gemini-2.5-flash-lite`) have both been exercised live.
-  The Anthropic adapter is written to the documented Messages API and covered by
-  stubbed-`httpx` unit tests, which verify request shape, JSON-mode fallback, schema
-  validation, and error handling — but **not** live compatibility.
+- **No adapter has been run against api.anthropic.com itself.** `openai` (DeepSeek),
+  `gemini` (`gemini-2.5-flash-lite`) and `anthropic` (DeepSeek's Anthropic-compatible
+  `/anthropic` surface) have all been exercised live, but no Anthropic API key was
+  available, so first-party Claude support is documented-but-unverified. An
+  Anthropic-compatible endpoint exercises the same request builder, response parser and
+  tool-use path — it does not prove first-party quirks like beta headers or long-context
+  behaviour.
 - **The Langfuse exporter is untested.** `--trace langfuse` builds an OTLP/HTTP exporter
   aimed at Langfuse's OpenTelemetry endpoint. It has never been run against a Langfuse
   instance. The verified tracing path is `--trace console`, which emits real

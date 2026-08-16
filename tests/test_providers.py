@@ -10,6 +10,7 @@ import pytest
 from llm_eval.errors import ProviderError
 from llm_eval.models import ProviderConfig
 from llm_eval.providers import available_providers, build_provider
+from llm_eval.providers.anthropic_compat import AnthropicProvider
 from llm_eval.providers.mock import MockProvider
 from llm_eval.providers.openai_compat import OpenAICompatProvider
 from llm_eval.scorers.judges import VERDICT_SCHEMA
@@ -284,9 +285,7 @@ class TestOpenAICompat:
             stub_openai(handler).complete_json("judge", VERDICT_SCHEMA)
         assert attempts == ["json_schema"], "a 5xx must not trigger the fallback retry"
 
-    def test_truncated_json_reports_the_token_budget(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_truncated_json_reports_the_token_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Regression: reasoning models exhaust max_tokens before emitting an answer.
 
         The bare parse error read like a model-quality problem; it was a budget
@@ -353,3 +352,129 @@ class TestOpenAICompat:
 
         unpriced = ProviderConfig(kind="mock", model="unlisted-model")
         assert _Bare(unpriced).price_usage(Usage(prompt_tokens=1_000_000)).cost_usd == 0.0
+
+
+def stub_anthropic(handler: object, **cfg_kwargs: object) -> AnthropicProvider:
+    transport = httpx.MockTransport(handler)  # type: ignore[arg-type]
+    client = httpx.Client(transport=transport)
+    config = ProviderConfig(
+        kind="anthropic", model="claude-test", api_key_env="TEST_KEY", **cfg_kwargs
+    )
+    return AnthropicProvider(config, client=client)
+
+
+class TestAnthropicCompat:
+    """Exercised against httpx.MockTransport - no network, no key, no vendor SDK."""
+
+    def test_sends_the_documented_auth_headers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-ant-test")
+        seen: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.update(request.headers)
+            return httpx.Response(
+                200,
+                json={
+                    "content": [{"type": "text", "text": "hi"}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+
+        stub_anthropic(handler).complete("hi")
+        assert seen["x-api-key"] == "sk-ant-test"
+        assert seen["anthropic-version"] == "2023-06-01"
+
+    def test_structured_output_forces_the_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-ant-test")
+        seen: dict[str, object] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.update(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "name": "record_verdict",
+                            "input": {"score": 1.0, "reasoning": "ok"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+
+        payload, _ = stub_anthropic(handler).complete_json("judge", VERDICT_SCHEMA)
+        assert seen["tool_choice"] == {"type": "tool", "name": "record_verdict"}
+        assert payload["score"] == 1.0
+
+    def test_falls_back_to_auto_when_a_forced_choice_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: reasoning models reject a forced tool_choice.
+
+        DeepSeek's Anthropic-compatible endpoint answers 400 "Thinking mode does
+        not support this tool_choice". `auto` is accepted and still emits a
+        tool_use block, so the provider stays usable instead of failing outright.
+        """
+        monkeypatch.setenv("TEST_KEY", "sk-ant-test")
+        choices: list[object] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            choice = json.loads(request.content)["tool_choice"]
+            choices.append(choice)
+            if choice.get("type") == "tool":
+                return httpx.Response(
+                    400,
+                    text='{"error":{"message":"Thinking mode does not support this tool_choice"}}',
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {"type": "thinking", "thinking": "..."},
+                        {
+                            "type": "tool_use",
+                            "name": "record_verdict",
+                            "input": {"score": 0.5, "reasoning": "partial"},
+                        },
+                    ],
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+
+        payload, _ = stub_anthropic(handler).complete_json("judge", VERDICT_SCHEMA)
+        assert choices == [{"type": "tool", "name": "record_verdict"}, {"type": "auto"}]
+        assert payload["score"] == 0.5
+
+    def test_server_errors_do_not_trigger_the_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TEST_KEY", "sk-ant-test")
+        attempts: list[object] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            attempts.append(json.loads(request.content)["tool_choice"])
+            return httpx.Response(503, text="tool_choice service unavailable")
+
+        with pytest.raises(ProviderError):
+            stub_anthropic(handler).complete_json("judge", VERDICT_SCHEMA)
+        assert len(attempts) == 1, "a 5xx must not be retried as a capability probe"
+
+    def test_prose_answer_under_auto_explains_itself(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """tool_choice=auto lets the model decline the tool; say which case it is."""
+        monkeypatch.setenv("TEST_KEY", "sk-ant-test")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if json.loads(request.content)["tool_choice"].get("type") == "tool":
+                return httpx.Response(400, text='{"error":{"message":"bad tool_choice"}}')
+            return httpx.Response(
+                200,
+                json={
+                    "content": [{"type": "text", "text": "I think it is fine."}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+
+        with pytest.raises(ProviderError, match="tool_choice=auto"):
+            stub_anthropic(handler).complete_json("judge", VERDICT_SCHEMA)

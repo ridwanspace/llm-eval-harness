@@ -1,12 +1,16 @@
 """Anthropic Messages API adapter (httpx, no SDK).
 
-STATUS: UNTESTED against the live API. It is written against the documented
-``POST /v1/messages`` contract but has only ever been exercised against a stub
-transport in the test-suite. Treat it as a starting point, not a validated
-integration - the README says the same thing.
+STATUS: verified against an Anthropic-*compatible* endpoint (DeepSeek's
+``/anthropic`` surface, 2026-08-16) for both plain completion and structured
+output. It has **not** been run against api.anthropic.com itself -- no Anthropic
+key was available -- so treat first-party support as documented-but-unverified.
 
-Structured output is obtained via a single-tool ``tool_choice`` forcing function, which
-is the documented way to make Claude emit a schema-conforming object.
+Structured output is obtained by declaring a single tool and forcing it with
+``tool_choice``, which is the documented way to make Claude emit a
+schema-conforming object. Reasoning models on compatible endpoints reject a
+forced choice ("Thinking mode does not support this tool_choice"), so the
+adapter falls back to ``{"type": "auto"}``, which still yields a ``tool_use``
+block alongside the thinking blocks.
 """
 
 from __future__ import annotations
@@ -30,8 +34,27 @@ DEFAULT_BASE_URL = "https://api.anthropic.com/v1"
 API_VERSION = "2023-06-01"
 
 
+def _is_forced_tool_choice_rejection(exc: Exception) -> bool:
+    """True when an error looks like the endpoint refusing a forced ``tool_choice``.
+
+    Matches the shape of the rejection -- a 4xx naming ``tool_choice`` -- rather than
+    one vendor's prose, for the same reason the OpenAI adapter matches on shape: a
+    literal-string match works on exactly the endpoint it was written against and
+    silently disables the fallback everywhere else.
+
+    5xx responses and transport failures deliberately do not match; retrying those in
+    a degraded mode would hide an outage behind weaker structured output.
+    """
+    text = str(exc).lower()
+    return "returned http 4" in text and "tool_choice" in text
+
+
 class AnthropicProvider(Provider):
-    """Anthropic Messages API. Untested against the live service."""
+    """Anthropic Messages API.
+
+    Verified against an Anthropic-compatible endpoint; not against
+    api.anthropic.com itself. See the module docstring.
+    """
 
     kind = "anthropic"
 
@@ -112,7 +135,19 @@ class AnthropicProvider(Provider):
             }
         ]
         payload["tool_choice"] = {"type": "tool", "name": "record_verdict"}
-        body, latency_ms = self._post(payload)
+        try:
+            body, latency_ms = self._post(payload)
+        except ProviderError as exc:
+            # Reasoning models on Anthropic-compatible endpoints reject a forced
+            # tool_choice -- DeepSeek answers "Thinking mode does not support this
+            # tool_choice". `auto` is accepted and still emits a tool_use block next
+            # to the thinking blocks, so retry there rather than losing the provider.
+            # A 5xx or transport failure must not be swallowed as a capability probe.
+            if not _is_forced_tool_choice_rejection(exc):
+                raise
+            logger.debug("forced tool_choice rejected, retrying with tool_choice=auto")
+            payload["tool_choice"] = {"type": "auto"}
+            body, latency_ms = self._post(payload)
 
         parsed: dict[str, Any] | None = None
         for block in body.get("content") or []:
@@ -122,7 +157,14 @@ class AnthropicProvider(Provider):
                     parsed = candidate
                 break
         if parsed is None:
-            raise ProviderError(f"Model did not call record_verdict: {json.dumps(body)[:300]}")
+            # With tool_choice=auto the model may legitimately answer in prose instead
+            # of calling the tool, so say which case this is rather than reporting a
+            # bare "no tool call" that reads like a transport fault.
+            raise ProviderError(
+                "Model did not call record_verdict. With a reasoning model this usually "
+                "means it answered in prose under tool_choice=auto; a stricter judge "
+                f"prompt or a non-reasoning model fixes it. Response: {json.dumps(body)[:300]}"
+            )
         try:
             validate(instance=parsed, schema=schema)
         except ValidationError as exc:
