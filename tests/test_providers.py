@@ -324,3 +324,32 @@ class TestOpenAICompat:
             )
         )
         assert provider.complete("hi").usage.cost_usd == 0.0
+
+    def test_every_provider_prices_from_the_same_config_field(self) -> None:
+        """Regression: pricing was wired into the OpenAI adapter only.
+
+        Gemini and Anthropic reported cost_usd 0.0 no matter what the suite
+        declared, so `cost_budget` was silently inert for them -- a scorer that
+        always passes is worse than one that is absent. Pricing now lives on the
+        Provider base class, so a new adapter inherits it.
+        """
+        from llm_eval.models import ProviderConfig, Usage
+        from llm_eval.providers.base import Completion, Provider
+
+        class _Bare(Provider):
+            def complete(self, prompt: str, system: str | None = None) -> Completion:  # noqa: ARG002
+                raise NotImplementedError
+
+            def complete_json(self, prompt, schema, system=None):  # type: ignore[no-untyped-def]
+                raise NotImplementedError
+
+        cfg = ProviderConfig(
+            kind="mock",
+            model="some-model",
+            prices_per_mtok={"some-model": (0.14, 0.28)},
+        )
+        priced = _Bare(cfg).price_usage(Usage(prompt_tokens=1_000_000, completion_tokens=1_000_000))
+        assert priced.cost_usd == pytest.approx(0.42)
+
+        unpriced = ProviderConfig(kind="mock", model="unlisted-model")
+        assert _Bare(unpriced).price_usage(Usage(prompt_tokens=1_000_000)).cost_usd == 0.0

@@ -327,7 +327,7 @@ exit 1**. A gate that cannot fail is decoration, so the failing case is tested t
 | `mock` | **Verified.** Deterministic, offline; powers the tests and demo |
 | `openai` | **Verified live** against DeepSeek's OpenAI-compatible endpoint, 2026-08-16 (see below). Also covered by stubbed-transport unit tests |
 | `anthropic` | **Untested.** Written to the documented Messages API |
-| `gemini` | **Untested.** Written to the documented generateContent API |
+| `gemini` | **Verified live** against `gemini-2.5-flash-lite`, 2026-08-16 — both plain completion and schema-validated judging |
 
 `openai` targets any OpenAI-compatible `/v1/chat/completions` endpoint — Azure, Together,
 Groq, Fireworks, OpenRouter, vLLM, Ollama, LM Studio — via `base_url`:
@@ -389,6 +389,24 @@ conclusion would have been "LLM judges are noisy, use `--judge-repeat`" — with
 plausible variance figure attached. It was a token-budget bug, and repeat sampling made
 it worse, not better.
 
+### Two judges, two verdicts
+
+The same six-case suite, same prompt, judged by two different models:
+
+```bash
+llm-eval run examples/suites/live_deepseek_v1.yaml   # mean 1.000, 6/6 pass, $0.000220
+llm-eval run examples/suites/live_gemini_v1.yaml     # mean 0.944, 5/6 pass, $0.000107
+```
+
+`gemini-2.5-flash-lite` failed `student-discount` on faithfulness (0.00) where
+`deepseek-v4-flash` passed it. Neither is obviously right — the answer generalises
+slightly beyond the supplied context, and the two judges drew the line differently.
+
+The practical consequence is that a judge model is part of your eval's definition, not
+an interchangeable detail: swapping it moves scores for reasons that have nothing to do
+with the system under test. That is precisely what `llm-eval diff` is for, and it is
+also why the harness records the judge's model in every run artifact.
+
 ---
 
 ## What is untested
@@ -396,11 +414,11 @@ it worse, not better.
 Stated plainly, because an eval tool that overstates its own verification is
 self-defeating:
 
-- **The `anthropic` and `gemini` providers have never received a real response.** Only
-  the `openai` kind has been exercised live (against DeepSeek). The other two are written
-  to their documented HTTP APIs and covered by stubbed-`httpx` unit tests, which verify
-  request shape, JSON-mode fallback, schema validation, and error handling — but **not**
-  live compatibility.
+- **The `anthropic` provider has never received a real response.** `openai` (against
+  DeepSeek) and `gemini` (against `gemini-2.5-flash-lite`) have both been exercised live.
+  The Anthropic adapter is written to the documented Messages API and covered by
+  stubbed-`httpx` unit tests, which verify request shape, JSON-mode fallback, schema
+  validation, and error handling — but **not** live compatibility.
 - **The Langfuse exporter is untested.** `--trace langfuse` builds an OTLP/HTTP exporter
   aimed at Langfuse's OpenTelemetry endpoint. It has never been run against a Langfuse
   instance. The verified tracing path is `--trace console`, which emits real

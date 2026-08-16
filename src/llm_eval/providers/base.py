@@ -42,6 +42,19 @@ class Provider(abc.ABC):
     def model(self) -> str:
         return self.config.model
 
+    def price_usage(self, usage: Usage) -> Usage:
+        """Attach a cost to ``usage`` from ``config.prices_per_mtok``, if supplied.
+
+        Lives on the base class so every adapter prices consistently. Without a
+        price entry the cost stays 0.0 rather than being guessed -- an invented
+        vendor price in a report is worse than a blank column.
+        """
+        price = self.config.prices_per_mtok.get(self.config.model)
+        if price is None:
+            return usage
+        cost = (usage.prompt_tokens * price[0] + usage.completion_tokens * price[1]) / 1_000_000
+        return usage.model_copy(update={"cost_usd": cost})
+
     @abc.abstractmethod
     def complete(self, prompt: str, system: str | None = None) -> Completion:
         """Return a free-text completion."""

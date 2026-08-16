@@ -102,7 +102,7 @@ class GeminiProvider(Provider):
         body, latency_ms = self._post(self._payload(prompt, system))
         return Completion(
             text=self._text_from(body),
-            usage=self._usage_from(body),
+            usage=self.price_usage(self._usage_from(body)),
             latency_ms=latency_ms,
         )
 
@@ -129,7 +129,7 @@ class GeminiProvider(Provider):
             raise ProviderError(f"Judge JSON failed schema validation: {exc.message}") from exc
         completion = Completion(
             text=text,
-            usage=self._usage_from(body),
+            usage=self.price_usage(self._usage_from(body)),
             latency_ms=latency_ms,
             raw=body,
         )

@@ -93,7 +93,9 @@ class AnthropicProvider(Provider):
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         if not text:
             raise ProviderError(f"No text content in response: {json.dumps(body)[:300]}")
-        return Completion(text=text, usage=self._usage_from(body), latency_ms=latency_ms)
+        return Completion(
+            text=text, usage=self.price_usage(self._usage_from(body)), latency_ms=latency_ms
+        )
 
     def complete_json(
         self,
@@ -127,7 +129,7 @@ class AnthropicProvider(Provider):
             raise ProviderError(f"Judge JSON failed schema validation: {exc.message}") from exc
         completion = Completion(
             text=json.dumps(parsed),
-            usage=self._usage_from(body),
+            usage=self.price_usage(self._usage_from(body)),
             latency_ms=latency_ms,
             raw=body,
         )

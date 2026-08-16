@@ -193,17 +193,16 @@ class OpenAICompatProvider(Provider):
             # that looks generous can still cut the JSON mid-string. Say so, instead of
             # reporting a bare parse error that reads like a model-quality problem.
             if (body.get("choices") or [{}])[0].get("finish_reason") == "length":
-                reasoning = (
-                    (body.get("usage") or {}).get("completion_tokens_details") or {}
-                ).get("reasoning_tokens")
+                reasoning = ((body.get("usage") or {}).get("completion_tokens_details") or {}).get(
+                    "reasoning_tokens"
+                )
                 hint = (
                     f" The response hit max_tokens ({self.config.max_tokens})"
                     f"{f', spending {reasoning} of them on reasoning' if reasoning else ''}"
                     " and was cut off. Raise max_tokens for this provider."
                 )
                 raise ProviderError(
-                    f"Judge response was truncated before valid JSON.{hint} "
-                    f"Got: {text[:200]!r}"
+                    f"Judge response was truncated before valid JSON.{hint} Got: {text[:200]!r}"
                 ) from exc
             raise ProviderError(f"Judge did not return valid JSON (got: {text[:200]!r})") from exc
         if not isinstance(parsed, dict):
