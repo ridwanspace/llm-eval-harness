@@ -54,6 +54,13 @@ class ProviderConfig(BaseModel):
     max_tokens: int = 1024
     timeout_s: float = 60.0
     extra_headers: dict[str, str] = Field(default_factory=dict)
+    prices_per_mtok: dict[str, tuple[float, float]] = Field(
+        default_factory=dict,
+        description="Optional {model: [input_usd_per_mtok, output_usd_per_mtok]}. "
+        "Supply this to make cost_budget meaningful against a real provider: without "
+        "it the harness reports 0.0 rather than guessing a price it cannot verify. "
+        "Prices change, so treat any value here as dated by the suite file.",
+    )
 
 
 class TargetConfig(BaseModel):

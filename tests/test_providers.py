@@ -239,6 +239,78 @@ class TestOpenAICompat:
         assert attempts == ["json_schema", "json_object"]
         assert payload["score"] == 1
 
+    def test_falls_back_when_the_error_never_says_json_schema(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: DeepSeek rejects the field without naming it.
+
+        Its 400 reads "This response_format type is unavailable now". Matching on the
+        literal string "json_schema" -- as this fallback originally did -- left the
+        retry dead on every endpoint that words the rejection differently, which
+        surfaced as every judge silently scoring 0.0 rather than as an obvious error.
+        """
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        attempts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            mode = json.loads(request.content)["response_format"]["type"]
+            attempts.append(mode)
+            if mode == "json_schema":
+                return httpx.Response(
+                    400,
+                    text='{"error":{"message":"This response_format type is unavailable now"}}',
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": '{"score": 1, "reasoning": "ok"}'}}]},
+            )
+
+        payload, _ = stub_openai(handler).complete_json("judge", VERDICT_SCHEMA)
+        assert attempts == ["json_schema", "json_object"]
+        assert payload["score"] == 1
+
+    def test_server_errors_are_not_mistaken_for_capability_probes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 5xx must propagate, not silently downgrade to json_object mode."""
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+        attempts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            attempts.append(json.loads(request.content)["response_format"]["type"])
+            return httpx.Response(503, text="response_format service unavailable")
+
+        with pytest.raises(ProviderError):
+            stub_openai(handler).complete_json("judge", VERDICT_SCHEMA)
+        assert attempts == ["json_schema"], "a 5xx must not trigger the fallback retry"
+
+    def test_truncated_json_reports_the_token_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: reasoning models exhaust max_tokens before emitting an answer.
+
+        The bare parse error read like a model-quality problem; it was a budget
+        problem, and the message now says which.
+        """
+        monkeypatch.setenv("TEST_KEY", "sk-test")
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": '{"score": 1.0, "reasoning": "The ans'},
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {"completion_tokens_details": {"reasoning_tokens": 58}},
+                },
+            )
+
+        with pytest.raises(ProviderError, match="truncated"):
+            stub_openai(handler).complete_json("judge", VERDICT_SCHEMA)
+
     def test_cost_stays_zero_without_a_price_table(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The harness reports 0.0 rather than guessing a vendor price."""
         monkeypatch.setenv("TEST_KEY", "sk-test")

@@ -18,7 +18,7 @@ from .openai_compat import OpenAICompatProvider
 
 _BUILDERS: dict[str, Callable[[ProviderConfig], Provider]] = {
     "mock": lambda cfg: MockProvider(cfg),
-    "openai": lambda cfg: OpenAICompatProvider(cfg),
+    "openai": lambda cfg: OpenAICompatProvider(cfg, prices=dict(cfg.prices_per_mtok) or None),
     "anthropic": lambda cfg: AnthropicProvider(cfg),
     "gemini": lambda cfg: GeminiProvider(cfg),
 }

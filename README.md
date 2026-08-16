@@ -325,7 +325,7 @@ exit 1**. A gate that cannot fail is decoration, so the failing case is tested t
 | Kind | Status |
 |---|---|
 | `mock` | **Verified.** Deterministic, offline; powers the tests and demo |
-| `openai` | **Untested against a live endpoint** (see below); verified against a stubbed HTTP transport |
+| `openai` | **Verified live** against DeepSeek's OpenAI-compatible endpoint, 2026-08-16 (see below). Also covered by stubbed-transport unit tests |
 | `anthropic` | **Untested.** Written to the documented Messages API |
 | `gemini` | **Untested.** Written to the documented generateContent API |
 
@@ -342,7 +342,52 @@ provider:
 
 Cost reporting is opt-in: providers that have not been given a price table report
 `cost_usd: 0.0` rather than guessing a vendor price, so the cost column is never a
-fabricated number.
+fabricated number. Supply `prices_per_mtok` to make `cost_budget` meaningful:
+
+```yaml
+provider:
+  kind: openai
+  model: deepseek-v4-flash
+  base_url: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY
+  max_tokens: 4096
+  prices_per_mtok:
+    deepseek-v4-flash: [0.14, 0.28]   # input, output USD per 1M tokens
+```
+
+### What the first live run found
+
+Two bugs that the mock provider could not have surfaced, both now regression-tested:
+
+**1. The JSON-mode fallback was dead on every vendor but one.** `complete_json` requests
+`response_format: json_schema` and falls back to `json_object` when the endpoint rejects
+it. The fallback triggered on `"json_schema" in str(error)` — but DeepSeek answers
+*"This response_format type is unavailable now"*, never naming the field. The retry never
+fired, every judge call raised, and the run reported `mean 0.500, pass 0%`: not an error,
+just uniformly halved scores. Matching one vendor's prose turned a capability probe into
+a silent scoring bug. It now matches the *shape* of the rejection — a 4xx naming either
+the parameter or its value — and deliberately does not match 5xx, so an outage cannot be
+mistaken for a missing feature.
+
+**2. Reasoning models exhaust `max_tokens` before answering.** With `max_tokens: 1024`,
+judge responses were truncated mid-string — `{"score": 1.0, "reasoning": "The ans` — and
+the resulting parse failures scored 0. Because truncation depends on how verbose the
+model's reasoning happens to be, this produced *apparent judge variance*: three identical
+runs scored 0.931 / 1.000 / 0.986, and `--judge-repeat 3` looked **worse** (0.801–0.995)
+because it made three times as many calls, each able to truncate. Raising `max_tokens` to
+4096 fixed it: three consecutive runs then scored 1.000 / 1.000 / 1.000 with zero errored
+scorers. A single probe showed 58 of 106 completion tokens spent on reasoning before any
+answer text. Truncation is now diagnosed explicitly rather than reported as invalid JSON:
+
+```
+Judge response was truncated before valid JSON. The response hit max_tokens (64),
+spending 64 of them on reasoning and was cut off. Raise max_tokens for this provider.
+```
+
+The near-miss worth noting: had this been read as real judge noise, the honest-looking
+conclusion would have been "LLM judges are noisy, use `--judge-repeat`" — with a
+plausible variance figure attached. It was a token-budget bug, and repeat sampling made
+it worse, not better.
 
 ---
 
@@ -351,19 +396,25 @@ fabricated number.
 Stated plainly, because an eval tool that overstates its own verification is
 self-defeating:
 
-- **No live-API run.** Every number in this README comes from the deterministic mock
-  provider. The only key available in the development environment returned
-  `HTTP 401 invalid_api_key`, so the `openai`, `anthropic`, and `gemini` paths have never
-  received a real model response. They are covered by unit tests against stubbed
-  `httpx` transports — which verifies request shape, JSON-mode fallback, schema
-  validation, and error handling, but **not** live compatibility.
+- **The `anthropic` and `gemini` providers have never received a real response.** Only
+  the `openai` kind has been exercised live (against DeepSeek). The other two are written
+  to their documented HTTP APIs and covered by stubbed-`httpx` unit tests, which verify
+  request shape, JSON-mode fallback, schema validation, and error handling — but **not**
+  live compatibility.
 - **The Langfuse exporter is untested.** `--trace langfuse` builds an OTLP/HTTP exporter
   aimed at Langfuse's OpenTelemetry endpoint. It has never been run against a Langfuse
   instance. The verified tracing path is `--trace console`, which emits real
   OpenTelemetry spans per case and per scorer.
-- **No judge-variance measurement against a real model**, as described above.
-- **Mock scores are not model-quality claims.** `mean 0.917` describes a fixture, not any
-  real system's accuracy.
+- **No judge-variance figure for a real model.** The variance originally observed turned
+  out to be a truncation bug (above); once fixed, three consecutive runs scored
+  identically, which measures this six-case fixture rather than judge stability in
+  general. A real variance estimate needs a harder dataset where the judge is genuinely
+  uncertain — this one is not that.
+- **The demo numbers are mock numbers.** `mean 0.917` describes a fixture, not any real
+  system's accuracy. The live run scored 1.000 on the same suite: `deepseek-v4-flash`
+  handles both prompt versions cleanly, so the live diff correctly reports no regression.
+  The mock's deliberately-flawed v2 remains the better *illustration* of the feature,
+  while the live run is what proves the machinery works against a real provider.
 
 ---
 

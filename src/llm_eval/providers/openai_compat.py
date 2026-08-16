@@ -35,6 +35,26 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 PriceTable = dict[str, tuple[float, float]]
 
 
+def _is_response_format_rejection(exc: Exception) -> bool:
+    """True when an error looks like the endpoint refusing ``response_format``.
+
+    Vendors word this rejection differently. OpenAI names the offending parameter;
+    DeepSeek answers ``"This response_format type is unavailable now"`` and never
+    says ``json_schema`` at all. Matching a single vendor's prose silently disables
+    the fallback everywhere else -- which shows up as every judge scoring 0.0 rather
+    than as an obvious error -- so this matches the *shape* of the rejection: a 4xx
+    naming either the parameter or its value.
+
+    5xx responses and transport failures deliberately do not match. Those are real
+    failures, and retrying them in a degraded mode would hide an outage behind
+    slightly-worse structured output.
+    """
+    text = str(exc).lower()
+    if "returned http 4" not in text:
+        return False
+    return "json_schema" in text or "response_format" in text
+
+
 class OpenAICompatProvider(Provider):
     """Chat-completions over any OpenAI-compatible HTTP endpoint."""
 
@@ -152,9 +172,13 @@ class OpenAICompatProvider(Provider):
         try:
             body, latency_ms = self._post(payload)
         except ProviderError as exc:
-            # Endpoints that predate json_schema reject the field outright; retry in
-            # plain JSON mode before giving up.
-            if "json_schema" not in str(exc):
+            # Endpoints that predate json_schema reject the field, but they disagree on
+            # the wording: OpenAI names the offending parameter, while DeepSeek answers
+            # "This response_format type is unavailable now" without ever saying
+            # "json_schema". Matching one vendor's phrasing silently disables the
+            # fallback on every other vendor, so match the shape of the rejection
+            # instead -- any 4xx mentioning the field we just sent.
+            if not _is_response_format_rejection(exc):
                 raise
             logger.debug("json_schema response_format rejected, retrying with json_object")
             payload["response_format"] = {"type": "json_object"}
@@ -164,6 +188,23 @@ class OpenAICompatProvider(Provider):
         try:
             parsed = json.loads(text)
         except json.JSONDecodeError as exc:
+            # Truncation is the common cause and the confusing one: reasoning models
+            # spend part of max_tokens thinking before emitting any answer, so a budget
+            # that looks generous can still cut the JSON mid-string. Say so, instead of
+            # reporting a bare parse error that reads like a model-quality problem.
+            if (body.get("choices") or [{}])[0].get("finish_reason") == "length":
+                reasoning = (
+                    (body.get("usage") or {}).get("completion_tokens_details") or {}
+                ).get("reasoning_tokens")
+                hint = (
+                    f" The response hit max_tokens ({self.config.max_tokens})"
+                    f"{f', spending {reasoning} of them on reasoning' if reasoning else ''}"
+                    " and was cut off. Raise max_tokens for this provider."
+                )
+                raise ProviderError(
+                    f"Judge response was truncated before valid JSON.{hint} "
+                    f"Got: {text[:200]!r}"
+                ) from exc
             raise ProviderError(f"Judge did not return valid JSON (got: {text[:200]!r})") from exc
         if not isinstance(parsed, dict):
             raise ProviderError(f"Judge returned {type(parsed).__name__}, expected a JSON object.")

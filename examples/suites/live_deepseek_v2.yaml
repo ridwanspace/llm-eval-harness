@@ -1,0 +1,61 @@
+# Candidate suite: prompt v2, which adds an explicit grounding instruction and a terse
+# style constraint. Identical to v1 in every other respect - same dataset, same scorers,
+# same thresholds - so `llm-eval diff` attributes any movement to the prompt change.
+name: support-qa
+description: Grounded customer-support Q&A over a 6-case golden dataset.
+
+dataset:
+  path: ../datasets/support_qa.jsonl
+
+target:
+  name: support-bot
+  version: v2-deepseek
+  prompt_file: ../prompts/support_v2.txt
+  system: >-
+    You are a customer support assistant. Answer only from the supplied context and say
+    so when the context does not cover the question. Be terse.
+  provider:
+    kind: openai
+    model: deepseek-v4-flash
+    base_url: https://api.deepseek.com
+    api_key_env: DEEPSEEK_API_KEY
+    # deepseek-v4 is a reasoning model: part of max_tokens is spent thinking
+    # before any answer text is emitted, so 1024 truncates judge JSON mid-string.
+    max_tokens: 4096
+    # Cache-miss input / output USD per 1M tokens, from api-docs.deepseek.com
+    # as of 2026-08-16. Prices change; re-check before trusting a cost number.
+    prices_per_mtok:
+      deepseek-v4-flash: [0.14, 0.28]
+
+judge:
+  kind: openai
+  model: deepseek-v4-flash
+  base_url: https://api.deepseek.com
+  api_key_env: DEEPSEEK_API_KEY
+  max_tokens: 4096
+  prices_per_mtok:
+    deepseek-v4-flash: [0.14, 0.28]
+
+judge_repeat: 1
+
+scorers:
+  - type: regex_match
+    name: non_empty
+    pattern: "\\S"
+
+  - type: latency_budget
+    name: latency
+    max_ms: 120000
+
+  - type: cost_budget
+    name: cost
+    max_usd: 0.01
+
+  - type: faithfulness
+    name: faithfulness
+    threshold: 0.7
+    weight: 2.0
+
+  - type: relevance
+    name: relevance
+    threshold: 0.6
